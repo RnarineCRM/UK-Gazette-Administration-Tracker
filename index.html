@@ -486,16 +486,16 @@ table.dataTable a.notice-link:hover {
 
 /* ── CRM Lookup Link ────────────────────────────────────── */
 .crm-lookup-link {
-  display: inline-block;
-  margin-left: 4px;
-  text-decoration: none;
-  font-size: 13px;
-  cursor: pointer;
-  opacity: 0.7;
-  transition: opacity 0.2s;
+  color: var(--blue);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
 }
-.crm-lookup-link:hover {
-  opacity: 1;
+.crm-lookup-link:hover, .crm-lookup-link:focus-visible {
+  color: #073d5d;
+  text-decoration-thickness: 2px;
 }
 
 /* ── Footer ─────────────────────────────────────────────── */
@@ -653,9 +653,12 @@ dt { font-weight:600; color:var(--muted); padding-right:10px; }
       <span class="delay-value" id="delayValue">750ms</span>
     </div>
     <div class="setting-group setting-group-stack setting-group-wide">
-      <label for="lookupBase">Company lookup URL</label>
-      <input type="url" id="lookupBase" class="text-input" autocomplete="off" placeholder="https://example.org/search?number=">
-      <span class="setting-help" id="lookupHint">Optional. Add an HTTPS prefix for company links in this tab.</span>
+      <label for="lookupBase">Company lookup override</label>
+      <input type="url" id="lookupBase" class="text-input" autocomplete="off" placeholder="CRMZ National Registry (default)">
+      <span class="setting-help" id="lookupHint">Leave blank for CRMZ. Sign in to CRMZ in this browser before looking up a number.</span>
+    </div>
+    <div class="setting-group">
+      <a class="notice-link" id="openCrmz" target="_blank" rel="noopener noreferrer">Open CRMZ</a>
     </div>
     <div class="setting-group">
       <button class="btn-danger" id="clearAllData">Clear Stored Data</button>
@@ -776,6 +779,12 @@ dt { font-weight:600; color:var(--muted); padding-right:10px; }
     </table>
   </section>
 </main>
+<!-- CRMZ searches on form submission. Keep account information in the signed-in browser. -->
+<form id="crmzLookup" action="https://info.creditriskmonitor.com/Intranet/NatRegLookup.asp"
+      method="post" target="_blank" rel="noopener noreferrer" hidden>
+  <input type="hidden" name="NatRegNum">
+  <input type="hidden" name="Submit" value="SEARCH">
+</form>
 <dialog id="recordDialog">
   <div class="section-title"><h2 id="recordName"></h2><button id="closeRecord" class="secondary">Close</button></div>
   <dl id="recordFields"></dl>
@@ -1092,18 +1101,20 @@ function startDashboard() {
 
   const settings = loadSettings();
   settings.companiesHouseApiKey = '';
+  const crmzForm = document.getElementById('crmzLookup');
+  $('#openCrmz').attr('href',crmzForm.action);
+  const defaultLookupHint = $('#lookupHint').text();
   let lookupPrefix='';
-  function crmLookup(number) {
-    if (lookupPrefix) window.open(lookupPrefix + encodeURIComponent(number), '_blank', 'noopener,noreferrer');
-  }
   $('#lookupBase').on('change',function(){
     lookupPrefix='';
+    const crmz=new URL(crmzForm.action);
     try {
       const url = new URL(this.value.trim());
-      if (url.protocol==='https:' && !url.username && !url.password) lookupPrefix=url.href;
+      if (url.origin===crmz.origin && url.pathname.toLowerCase()===crmz.pathname.toLowerCase()) this.value='';
+      else if (url.protocol==='https:' && !url.username && !url.password) lookupPrefix=url.href;
     } catch {}
-    $('#lookupHint').text(lookupPrefix ? 'Company lookups enabled for this tab.' :
-      (this.value ? 'Enter a valid HTTPS URL without credentials.' : 'Optional. Add an HTTPS prefix for company links in this tab.'));
+    $('#lookupHint').text(lookupPrefix ? 'Using your custom lookup prefix for this tab. Clear it to use CRMZ.' :
+      (this.value ? 'Using CRMZ. A custom prefix must use HTTPS without credentials.' : defaultLookupHint));
     dataTable.rows().invalidate().draw(false);
   });
 
@@ -1259,6 +1270,29 @@ function startDashboard() {
       .replaceAll('"','&quot;').replaceAll("'",'&#39;');
   }
 
+  // Preserve registry identifiers as strings, including leading zeros and letter prefixes.
+  function companyNumberLink(value) {
+    const number = normalizeCompanyNumber(value);
+    if (!/^[A-Z0-9]+$/.test(number) || !/\d/.test(number)) return null;
+    const link = document.createElement('a');
+    link.className = 'crm-lookup-link';
+    link.href = lookupPrefix ? lookupPrefix + encodeURIComponent(number) : crmzForm.action;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.title = lookupPrefix ? 'Look up this company' : 'Look up in CRMZ';
+    link.textContent = number;
+    link.setAttribute('aria-label', number + ' — ' + link.title + ' in a new tab');
+    return link;
+  }
+
+  // A plain GET opens a blank CRMZ form. Submit the same two fields as its SEARCH button.
+  $('#gazetteTable,#recordFields').on('click auxclick','.crm-lookup-link',function(event) {
+    if (this.href !== crmzForm.action || (event.type==='auxclick' && event.button!==1)) return;
+    event.preventDefault();
+    crmzForm.elements.namedItem('NatRegNum').value = this.textContent;
+    crmzForm.requestSubmit();
+  });
+
   // Column data points into the 20-field record. Keep the table and exports in the same order.
   const fieldOrder = [0,1,9,2,3,4,5,6,7,8,10,11,12,13,19,17,18];
   function renderField(field, value, type, row) {
@@ -1273,9 +1307,7 @@ function startDashboard() {
       const label = field === COL.URL_NOTICE ? 'Notice ' + row[COL.NOTICE_ID] : 'Company page';
       return '<a class="notice-link" href="' + safe + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(label) + '</a>';
     }
-    if (field === COL.COMPANY_NUM && lookupPrefix) {
-      return safe + ' <a class="crm-lookup-link" href="#" aria-label="Look up company in CRM" title="Look up in CRM">&#x1F50D;</a>';
-    }
+    if (field === COL.COMPANY_NUM) return companyNumberLink(value)?.outerHTML || safe;
     return safe;
   }
   // ColReorder mutates numeric array indices. Keep each canonical row behind a named property.
@@ -1308,10 +1340,9 @@ function startDashboard() {
   });
   const dialog = document.getElementById('recordDialog');
   $('#closeRecord').on('click', () => dialog.close());
-  $('#gazetteTable').on('click','.view-record,.crm-lookup-link', function(e) {
+  $('#gazetteTable').on('click','.view-record', function(e) {
     e.preventDefault();
     const row = dataTable.row($(this).closest('tr')).data().record;
-    if (this.classList.contains('crm-lookup-link')) return crmLookup(row[COL.COMPANY_NUM]);
     $('#recordName').text(row[COL.COMPANY_NAME]);
     const fields = $('#recordFields').empty();
     const labels = getColumnHeaders().concat(['Administrators','Companies House registered address','Company type']);
@@ -1319,7 +1350,11 @@ function startDashboard() {
       if (col === COL.COMPANY_NAME) return;
       $('<dt>').text(labels[i]).appendTo(fields);
       const dd = $('<dd>').appendTo(fields);
-      if ((col === COL.URL_NOTICE || col === COL.URL_COMPANY) && row[col]) {
+      if (col === COL.COMPANY_NUM) {
+        const link=companyNumberLink(row[col]);
+        if (link) dd.append(link);
+        else dd.text(row[col] || '—');
+      } else if ((col === COL.URL_NOTICE || col === COL.URL_COMPANY) && row[col]) {
         $('<a>',{href:row[col],target:'_blank',rel:'noopener noreferrer'}).text(row[col]).appendTo(dd);
       } else dd.text(row[col] || '—');
     });
@@ -3205,4 +3240,5 @@ Copyright (C) 2013-present SheetJS
 </script>
 </body>
 </html>
+
 
