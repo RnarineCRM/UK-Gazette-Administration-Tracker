@@ -615,6 +615,15 @@ dt { font-weight:600; color:var(--muted); padding-right:10px; }
 
 #filterNote { color:#0d735e; font-weight:600; margin-top:6px; }
 #connectLive { margin-left:auto; }
+.saved-actions { border-top:1px solid #e4eaf0; padding-top:12px; margin-top:14px; }
+.saved-actions strong { margin-right:6px; }
+#liveHelp p { font-size:13px; line-height:1.55; margin:6px 0; max-width:105ch; }
+#liveHelp[open] { padding:12px 14px; border-left:3px solid var(--blue); background:#f3f7fb; }
+#fetchRange { padding-inline:22px; }
+@media (max-width:550px) {
+  #fetchRange, .saved-actions strong { width:100%; }
+  .fetch-controls button:not(#fetchRange), .saved-actions button { flex:auto; }
+}
 .settings-panel.open { max-height:800px; }
 .settings-panel:not(.open) { visibility:hidden; }
 @media (max-width:760px) { #connectLive { margin-left:0; } }
@@ -661,24 +670,16 @@ dt { font-weight:600; color:var(--muted); padding-right:10px; }
       <h2>Gazette notices</h2>
       <span id="serviceStatus" class="status">Local records</span>
     </div>
-    <div class="file-actions">
-      <button class="btn-primary" id="chooseFile">Import files</button>
-      <input type="file" id="importFiles" multiple accept=".xlsx,.csv,.json,.jsonld,.txt" aria-label="Choose import files" hidden>
-      <button class="secondary" id="backup">Back up all records</button>
-      <button class="secondary" id="connectLive">Connect live imports</button>
-    </div>
     <div class="fetch-controls">
       <label class="date-label">Published from<input type="date" class="date-input" id="startDate" required></label>
       <label class="date-label">Through<input type="date" class="date-input" id="endDate" required></label>
-      <button class="secondary" id="filterRange">Filter dates</button>
-      <button class="secondary" id="resetDates">All dates</button>
-      <button class="btn-primary" id="fetchRange" hidden>Load date range</button>
-      <button class="secondary" id="fetchToday" hidden>Today</button>
-      <button class="secondary" id="fetchNew" hidden title="Recheck the last completed date and continue through today">Since last update</button>
+      <button class="btn-primary" id="fetchRange" aria-describedby="serviceInfo">Load notices</button>
+      <button class="secondary" id="fetchToday">Load today</button>
+      <button class="secondary" id="fetchNew" title="Recheck the last completed date and continue through today">Since last update</button>
       <button class="secondary" id="resumeRun" hidden>Resume import</button>
+      <button class="secondary" id="connectLive" hidden>Disconnect</button>
     </div>
     <p class="hint" id="serviceInfo"></p>
-    <p class="hint" id="filterNote" hidden></p>
     <div id="progressArea" class="progress-area" role="status">
       <div class="progress-bar-track"><div class="progress-bar-fill" id="progressFill"></div></div>
       <div class="progress-info">
@@ -686,6 +687,22 @@ dt { font-weight:600; color:var(--muted); padding-right:10px; }
         <button class="btn-cancel" id="cancelFetch" hidden>Cancel</button>
       </div>
     </div>
+    <details id="liveHelp">
+      <summary>How to load live notices</summary>
+      <p>On Windows, extract the Windows helper ZIP and run <strong>Start helper.cmd</strong>. Keep the command window open.</p>
+      <p>On the published dashboard, choose dates and select <strong>Load notices</strong>. Check the website address in the approval window, select <strong>Allow this session</strong> and leave that window open. You can minimize it.</p>
+      <p>If the approval window closes or you opened the HTML from disk, run <strong>Open dashboard.cmd</strong> in the updated helper folder. If the helper is already running, <a id="openLocal" target="_blank" rel="noopener noreferrer">open the local dashboard for these dates</a> and select <strong>Load notices</strong>. The local dashboard saves records separately.</p>
+      <p>For saved notices, use <strong>Import files</strong> with a dashboard backup or an Excel or CSV export.</p>
+    </details>
+    <div class="file-actions saved-actions">
+      <strong>Saved records</strong>
+      <button class="secondary" id="filterRange">Filter saved records</button>
+      <button class="secondary" id="resetDates">All dates</button>
+      <button class="secondary" id="chooseFile">Import files</button>
+      <input type="file" id="importFiles" multiple accept=".xlsx,.csv,.json,.jsonld,.txt" aria-label="Choose import files" hidden>
+      <button class="secondary" id="backup">Back up all records</button>
+    </div>
+    <p class="hint" id="filterNote" hidden></p>
     <details id="pasteArea">
       <summary>Supported files and manual JSON import</summary>
       <p class="hint">Bring in an Excel or CSV export from the previous dashboard, a dashboard backup, or saved Gazette JSON files. Matching notice IDs are merged.</p>
@@ -700,7 +717,7 @@ dt { font-weight:600; color:var(--muted); padding-right:10px; }
   <section id="detailsPanel" hidden>
     <div class="section-title">
       <h2 id="detailsCount"></h2>
-      <button class="secondary" id="retryDetails" hidden>Load missing details</button>
+      <button class="secondary" id="retryDetails">Load missing details</button>
     </div>
     <details><summary>Review incomplete notices</summary><ul id="detailsList"></ul></details>
   </section>
@@ -1112,7 +1129,11 @@ function startDashboard() {
   const isoDate = value => parseCalendarDateValue(value)?.format('YYYY-MM-DD') || '';
   const dedup = list => Array.from(new Set(list));
   let running = null;
-  let service = false;
+  const helperOrigin = 'http://127.0.0.1:48138';
+  const localDashboard = location.origin === helperOrigin;
+  let service = localDashboard;
+  let pendingLoad = null;
+  let liveRequest = false;
   let previousDay = ukToday();
 
   function loadCompaniesHouseCache() {
@@ -1279,7 +1300,7 @@ function startDashboard() {
       {targets:'_all',createdCell:(cell,value) => {cell.title=String(value ?? '');}}
     ],
     language:{
-      emptyTable:'Use Import files to open saved notices or connect live imports.',
+      emptyTable:'Choose publication dates and select Load notices, or use Import files to open a saved backup.',
       info:'Showing _START_ to _END_ of _TOTAL_ records',
       infoEmpty:'No records available',
       search:'Search'
@@ -1476,6 +1497,7 @@ function startDashboard() {
     updateStats(rows);
     renderDetails(rows);
     $('#statUpdated').text(localStorage.getItem(LAST_UPDATED_KEY) || 'Never');
+    updateControls();
   }
 
   function toProperCase(str) {
@@ -1934,18 +1956,21 @@ function startDashboard() {
       'results-page-size':'50', 'sort-by':'latest-date'
     });
     $('#feedUrlLink').attr('href','https://www.thegazette.co.uk/insolvency/notice/data.json?' + params);
+    $('#openLocal').attr('href',helperOrigin+'/#'+new URLSearchParams({from:$startDate.val(),to:$endDate.val()}));
   }
 
   function updateControls() {
-    const busy = !!running;
-    $('#chooseFile,#filterRange,#resetDates,#connectLive').prop('disabled',busy);
-    $('#fetchToday,#fetchNew,#fetchRange,#retryDetails').prop('hidden',!service);
-    $('#fetchToday,#fetchNew,#fetchRange,#retryDetails,#resumeRun').prop('disabled',busy || !service);
+    const busy = !!running || !!pendingLoad;
+    const saved = dataTable.rows().count() > 0;
+    $('#chooseFile').prop('disabled',busy);
+    $('#filterRange,#resetDates,#backup').prop('disabled',busy || !saved);
+    $('#connectLive').prop('hidden',!popup).prop('disabled',!!running);
+    $('#fetchToday,#fetchNew,#fetchRange,#retryDetails,#resumeRun').prop('disabled',busy);
     $('#startDate,#endDate,#clearAllData,#parsePasted,#importFiles,#companiesHouseApiKey').prop('disabled',busy);
     const [next] = pendingRanges();
-    $('#resumeRun').prop('hidden',busy || !service || !next)
+    $('#resumeRun').prop('hidden',busy || !next)
       .text(next ? 'Resume ' + next.from + (next.from === next.to ? '' : ' – ' + next.to) : 'Resume import');
-    $cancelFetch.prop('hidden',!busy);
+    $cancelFetch.prop('hidden',!running);
   }
 
   function updateClock() {
@@ -1953,55 +1978,66 @@ function startDashboard() {
     const today = ukToday();
     const hour = Number(new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/London',hour:'2-digit',hourCycle:'h23'}).format(now));
     const open = hour >= 21 || hour < 7;
-    if (today !== previousDay && !running) {
+    if (today !== previousDay && !running && !pendingLoad) {
       if ($endDate.val() === previousDay && $startDate.val() === previousDay) setRange(today, today);
       previousDay = today;
       updateStats(dataTable.rows().data().toArray().map(item=>item.record));
     }
     $('#startDate,#endDate').attr('max',today);
-    $('#serviceStatus').text(service ? (open ? 'Ready to import' : 'Queue available') : 'Saved records')
+    $('#serviceStatus').text(pendingLoad ? 'Waiting for approval' : service ? (open ? 'Ready to import' : 'Queue available') : 'Live imports disconnected')
       .toggleClass('ready',service && open);
-    $('#serviceInfo').text(!service ? 'Import Excel, CSV or JSON files to save records in this browser. For live notices, run Start helper.cmd on your Windows PC and select Connect live imports.' :
-      open ? 'All pages and notice details load automatically. Live imports run from 9 pm to 7 am UK time.' :
-      'Choose your dates now to queue an import for 9 pm UK time. Keep the dashboard, helper window and launcher open, and your computer awake.');
-    $fetchRange.text(service && !open ? 'Queue date range' : 'Load date range');
+    const hours = open ? 'Live imports run from 9 pm to 7 am UK time.' :
+      'Load notices queues your request for 9 pm UK time. Keep the windows open and your PC awake.';
+    const instruction = localDashboard ? 'Choose dates to load all pages directly from The Gazette.' :
+      location.protocol === 'file:' ? 'For live notices, run Open dashboard.cmd from the Windows helper folder.' :
+      pendingLoad ? 'Check the site address and choose Allow this session to start loading.' :
+      service ? 'Keep the helper and approval window open. You can minimize them.' :
+      'Run Start helper.cmd on your PC, then select Load notices and approve the connection.';
+    $('#serviceInfo').text(instruction+' '+hours);
     if (!running) updateControls();
   }
 
 
   // A local popup approves this HTTPS origin and hands this tab a temporary port.
   // Only a feed path or numeric notice IDs travel over it. No passwords or saved rows.
-  const helperOrigin = 'http://127.0.0.1:48138';
   const connectButton = document.getElementById('connectLive');
+  const liveHelp = document.getElementById('liveHelp');
   let popup=null, port=null, monitor=0, timeout=0, requestId=0, pendingReply=null;
+  function connectionHelp(message) {
+    if (!localDashboard) liveHelp.open=true;
+    showProgress(message,0,'error');
+  }
   function endConnection(message='') {
     clearInterval(monitor);
     clearTimeout(timeout);
+    pendingLoad=null;
     if (port) {
+      port.onmessage=null;
       port.postMessage({type:'gazette-disconnect'});
       port.close();
     }
-    if (service) running?.abort();
+    if (liveRequest) running?.abort(new Error(message || 'The helper disconnected. Select Load notices to reconnect.'));
     if (pendingReply) pendingReply.reject(new Error('The Windows helper disconnected.'));
     port=null;
     popup=null;
     service=false;
-    connectButton.textContent='Connect live imports';
     updateClock();
     updateControls();
-    if (message) showProgress(message,0,'error');
+    if (message) connectionHelp(message);
   }
 
   function onPortMessage(event) {
     const packet=event.data;
-    if (packet?.type==='gazette-connected') {
+    if (packet?.type==='gazette-connected' && pendingLoad && !service && popup && !popup.closed) {
+      const {from,to,detailsOnly}=pendingLoad;
+      pendingLoad=null;
       service=true;
       connectButton.textContent='Disconnect';
+      liveHelp.open=false;
       updateClock();
-      showProgress('Connected. Choose publication dates and select ' + $fetchRange.text() + '.',100,'done');
-      updateControls();
+      loadRange(from,to,detailsOnly);
     } else if (packet?.type==='gazette-disconnected') {
-      endConnection('The helper disconnected. File import and saved records are still available.');
+      endConnection('The connection ended. Choose Load notices to reconnect, or use Open dashboard.cmd to load without an approval window.');
     } else if (service && pendingReply && packet?.id===pendingReply.id) {
       if (typeof packet.body!=='string' || !Number.isInteger(packet.status) || packet.status<200 || packet.status>599) {
         pendingReply.reject(new Error('Unexpected helper response.'));
@@ -2012,40 +2048,50 @@ function startDashboard() {
   }
 
   window.addEventListener('message',event=>{
-    if (!popup || port || event.source!==popup || event.origin!==helperOrigin || event.data?.type!=='gazette-ready') return;
+    if (!popup || !pendingLoad || port || event.source!==popup || event.origin!==helperOrigin || event.data?.type!=='gazette-ready') return;
     clearTimeout(timeout);
     const channel=new MessageChannel();
     port=channel.port1;
-    port.onmessage=onPortMessage;
+    port.onmessage=event=>{ if (port===channel.port1) onPortMessage(event); };
     popup.postMessage({type:'gazette-connect'},helperOrigin,[channel.port2]);
-    showProgress('Check the site address in the helper window and select Allow this session if you trust it.',0,'info');
+    showProgress('Waiting for approval. Leave the approval window open during the import.',0,'info');
   });
 
   connectButton.addEventListener('click',()=>{
-    if (popup) {
-      endConnection();
-      showProgress('Disconnected. Saved records are still available.',100,'done');
-      return;
-    }
-    if (location.protocol!=='https:' && !(location.protocol==='http:' && ['localhost','127.0.0.1'].includes(location.hostname))) {
-      showProgress('For live imports, open this dashboard on your HTTPS GitHub Pages site.',0,'error');
-      return;
-    }
-    popup=window.open(helperOrigin+'/connect.html#'+encodeURIComponent(location.origin),'_blank','popup,width=530,height=520');
-    if (!popup) return showProgress('Allow the connection window in your browser, then try again.',0,'error');
-    connectButton.textContent='Cancel connection';
-    showProgress('Waiting for the Windows helper. Keep the new window open.',0,'info');
-    monitor=setInterval(()=>{
-      if (popup?.closed) endConnection('The helper window closed. Connect again for live imports.');
-    },900);
-    timeout=setTimeout(()=>{
-      if (!port) endConnection('Could not connect. Run Start helper.cmd on this PC, then choose Connect live imports.');
-    },9000);
+    const text = pendingLoad ? 'Connection cancelled. Select Load notices when ready.' : 'Disconnected. Your saved records are still available.';
+    endConnection();
+    showProgress(text,100,'done');
   });
+
+  // Open the approval window within the user's click. Start only the approved range.
+  function connectForLoad(from,to,detailsOnly) {
+    if (location.protocol!=='https:' && !(location.protocol==='http:' && ['localhost','127.0.0.1'].includes(location.hostname))) {
+      return connectionHelp('This copy is open from disk or an unsecured site. Run Open dashboard.cmd on Windows, or open the published HTTPS dashboard.');
+    }
+    try {
+      popup=window.open(helperOrigin+'/connect.html#'+encodeURIComponent(location.origin),'_blank','popup,width=530,height=520');
+    } catch { popup=null; }
+    if (!popup) return connectionHelp('The approval window was blocked. Allow popups for this site or use Open dashboard.cmd on Windows.');
+    pendingLoad={from,to,detailsOnly};
+    connectButton.textContent='Cancel connection';
+    liveHelp.open=false;
+    updateClock();
+    showProgress('Connecting to the Windows helper. Keep the new window open.',0,'info');
+    monitor=setInterval(()=>{
+      if (popup?.closed) endConnection('The approval window closed. Select Load notices and leave that window open, or run Open dashboard.cmd on Windows.');
+    },500);
+    timeout=setTimeout(()=>{
+      if (!port) endConnection('Could not reach the Windows helper. Run Start helper.cmd on this PC and select Load notices again.');
+    },7000);
+  }
 
   window.addEventListener('pagehide',()=>{ if(popup) endConnection(); });
   function helperRequest(path,signal) {
     signal.throwIfAborted();
+    if (localDashboard) {
+      return fetch('/api/'+path,{signal,cache:'no-store',mode:'same-origin',redirect:'error',credentials:'omit',
+        headers:{'X-Gazette-Client':'1'}});
+    }
     if (!service || !port || pendingReply) throw new Error('Connect the Windows helper to continue.');
     return new Promise((resolve,reject)=>{
       const id=++requestId;
@@ -2107,7 +2153,7 @@ function startDashboard() {
         response = await helperRequest(path,signal);
       } catch (err) {
         signal.throwIfAborted();
-        throw new Error('The Windows helper did not respond. Reconnect and resume the import.');
+        throw new Error(localDashboard ? 'The local helper stopped responding. Run Open dashboard.cmd and resume.' : 'The Windows helper did not respond. Select Disconnect before retrying.');
       }
       if (response.status === 200) {
         if (path.startsWith('notice/')) return response.text();
@@ -2385,17 +2431,19 @@ function startDashboard() {
   }
 
   async function loadRange(from,to,detailsOnly=false) {
-    if (running) return;
-    if (!service) return showProgress('Connect live imports to load notices automatically.',0,'error');
+    if (running || pendingLoad) return;
     if (!detailsOnly && (!from || !to || from > to || to > ukToday() || isoDate(from) !== from || isoDate(to) !== to)) {
       return showProgress('Choose valid dates in order, ending no later than today in the UK.',0,'error');
     }
+    if (!detailsOnly) setRange(from,to);
+    if (popup?.closed) endConnection();
+    if (!service) return connectForLoad(from,to,detailsOnly);
     clearDateFilter();
+    liveRequest = true;
     running = new AbortController();
     updateControls();
     try {
       if (!detailsOnly) {
-        setRange(from,to);
         rememberRange(from,to);
       }
       const items = detailsOnly
@@ -2418,9 +2466,10 @@ function startDashboard() {
       }
       showProgress(summary+extra,100,r.incomplete ? 'error' : 'done');
     } catch (err) {
-      const reason = running.signal.aborted ? 'Import cancelled.' : 'Import stopped. ' + err.message;
+      const reason = running.signal.aborted ? (running.signal.reason?.name==='AbortError' ? 'Import cancelled.' : running.signal.reason.message) : 'Import stopped. ' + err.message;
       showProgress(reason + ' Completed batches are saved. ' + (detailsOnly ? 'Retry missing details when ready.' : 'Select Resume to continue.'),0,'error');
     } finally {
+      liveRequest = false;
       running = null;
       updateControls();
       updateClock();
@@ -2741,6 +2790,16 @@ function startDashboard() {
     URL.revokeObjectURL(url);
   });
 
+  if (localDashboard) {
+    liveHelp.hidden=true;
+    // The link can prefill the date controls. A local click is still required.
+    const dates=new URLSearchParams(location.hash.slice(1));
+    const from=dates.get('from'),to=dates.get('to');
+    if (from && to && from<=to && to<=ukToday() && isoDate(from)===from && isoDate(to)===to) {
+      setRange(from,to);
+      history.replaceState(null,'',location.pathname);
+    }
+  }
   renderDetails(storedData);
   updateSourceLink();
   updateControls();
