@@ -986,6 +986,9 @@ body:has(#recordDialog[open]){overflow:hidden}
   #gazetteTable tbody tr:has(.field-19){padding:14px 5px}
 }
 
+
+#earlyExtra {margin:0 0 10px;overflow-wrap:anywhere}
+#earlyExtra a,#detailsList a {font-weight:600}
 </style>
 </head>
 <body>
@@ -1046,9 +1049,11 @@ body:has(#recordDialog[open]){overflow:hidden}
       <button class="secondary" id="fetchToday">Load today</button>
       <button class="secondary" id="fetchNew" title="Recheck the last completed date and continue through today">Since last update</button>
       <button class="secondary" id="resumeRun" hidden>Resume import</button>
+      <button type="button" class="secondary" id="overnightButton" title="Read the latest saved 12:30 AM Eastern run from the Windows helper">Overnight results</button>
       <button class="secondary" id="connectLive" hidden>Disconnect</button>
     </div>
     <p class="hint" id="serviceInfo"></p>
+    <p class="hint" id="overnightStatus" role="status" hidden></p>
     <div id="progressArea" class="progress-area" role="status">
       <div class="progress-bar-track"><div class="progress-bar-fill" id="progressFill"></div></div>
       <div class="progress-info">
@@ -1072,22 +1077,23 @@ body:has(#recordDialog[open]){overflow:hidden}
           </div>
         </div>
         <div id="earlyDrop">
-          <h4>2. Import the list</h4>
-          <p>Drop saved JSON files here or paste the entire page. One list gives you all the notices on that page.</p>
+          <h4>2. Import a list or full notice</h4>
+          <p>Paste one complete list or notice JSON, or drop several saved JSON files here. Each list contains short excerpts.</p>
           <div class="early-actions">
             <button type="button" class="btn-primary" id="earlyChoose">Choose JSON files</button>
-            <input id="earlyFiles" type="file" multiple accept=".json,.txt,application/json" aria-label="Saved Gazette lists" hidden>
-            <button type="button" class="secondary" id="earlyPaste" aria-expanded="false" aria-controls="earlyEditor">Paste a list</button>
+            <input id="earlyFiles" type="file" multiple accept=".json,.jsonld,.txt,application/json,application/ld+json" aria-label="Gazette lists and full notice JSON" hidden>
+            <button type="button" class="secondary" id="earlyPaste" aria-expanded="false" aria-controls="earlyEditor">Paste JSON</button>
           </div>
           <div id="earlyEditor" hidden>
-            <textarea id="earlyText" rows="3" aria-label="Gazette list JSON" placeholder="Paste the entire Gazette JSON page here"></textarea>
-            <button type="button" class="btn-primary" id="earlyApply">Import pasted list</button>
+            <textarea id="earlyText" rows="3" aria-label="Gazette list or full notice JSON" placeholder="Paste one complete Gazette list or full notice JSON here"></textarea>
+            <button type="button" class="btn-primary" id="earlyApply">Import pasted JSON</button>
           </div>
         </div>
       </div>
       <p class="early-result" id="earlyStatus" role="status" hidden></p>
+      <p id="earlyExtra" hidden><strong>Need full details sooner?</strong> Open <a id="earlyDetailLink" rel="noopener noreferrer" target="_blank"></a>, then paste that notice JSON above. You can also choose saved notice files together.</p>
       <div class="early-footer">
-        <p id="earlyHint">The list includes names, IDs and available company numbers. The full import adds details later.</p>
+        <p id="earlyHint">Lists can be shortened. Only complete addresses are saved.</p>
         <button class="secondary" id="earlyFinish" type="button" hidden>Load full details</button>
       </div>
     </section>
@@ -1830,7 +1836,7 @@ function startDashboard() {
   function makeBatch(kind,ids=[]){return {kind,at:Date.now(),all:new Set(ids),new:new Set(),updated:new Set()}}
   function loadBatch(){
     const v=stored(LATEST_KEY);
-    if(!v||!['Full import','File import','Early Import','Detail check'].includes(v.kind))return null;
+    if(!v||!['Full import','File import','Early Import','Detail check','Overnight import'].includes(v.kind))return null;
     const batch=makeBatch(v.kind);batch.at=v.at;batch.partial=v.partial===true;
     for(const key of ['all','new','updated']){
       if(!Array.isArray(v[key]))return null;
@@ -1851,10 +1857,11 @@ function startDashboard() {
     for(const id of changes.addedIds)batch.new.add(id);
     for(const id of changes.changedIds)if(!batch.new.has(id))batch.updated.add(id);
   }
-  function publishEarly(ids,added){
+  function publishEarly(ids,added,changed=[]){
     const batch=makeBatch('Early Import',ids);
     for(const row of added)earlyAdded.add(row[4]);
     batch.new=new Set(ids.filter(id=>earlyAdded.has(id)));
+    batch.updated=new Set(changed.filter(id=>!batch.new.has(id)));
     publishBatch(batch);
   }
   let reviewFilter='all',batchFilter='',companyFilter='',dateFilter=null,previousFilters=null;
@@ -2024,6 +2031,7 @@ function startDashboard() {
       .append($('<a>',{href:noticeUrl(detailId),target:'_blank',rel:'noopener noreferrer',class:'notice-link'}).text('Open Gazette ↗'));
     const company=companyNumberLink(row[5]);
     if(company)$('#recordActions').append(company);
+    if(missing(row))$('#recordActions').append(detailJsonLink(row[4]));
     $('#recordMessage').text(noticeValue(row,COL.IMPORTANT_MSG));
     $('#registeredValue').text(noticeValue(row,COL.REG_OFFICE));
     $('#tradingValue').text(noticeValue(row,COL.PRINCIPAL_ADDR));
@@ -2403,9 +2411,19 @@ function startDashboard() {
 
   function extractAddressLabel(address) {
     if (!address) return '';
-    if (Array.isArray(address)) return extractAddressLabel(address[0]);
-    if (typeof address === 'string') return cleanText(address);
-    return cleanText(address.label || address['@label'] || '');
+    if (Array.isArray(address)) return address.map(extractAddressLabel).find(Boolean)||'';
+    const valid = text => text && !isTruncatedText(text) && !/^(?:https?:\/\/|urn:|#)/i.test(text);
+    if (typeof address === 'string') return valid(cleanText(address)) ? cleanText(address) : '';
+    const label=cleanText(address.label || address['vcard:label'] || address['rdfs:label'] || address['@label']);
+    if(valid(label))return label;
+    // Keep each address on its own node. Use structured vCard components
+    // only if the street and a postcode are both supplied.
+    const field = prop => cleanText(address['vcard:'+prop] || address[prop]);
+    const street=field('street-address'),postcode=field('postal-code');
+    if(!valid(street))return '';
+    if(/\b(?:GIR\s*0AA|[A-Z]{1,2}\d[A-Z0-9]?\s*\d[A-Z]{2})\.?$/i.test(street))return street;
+    if(!valid(postcode))return '';
+    return [...new Set([street,field('locality'),field('region'),postcode].filter(valid))].join(', ');
   }
 
   function extractOrganisationNameFallback(rawJsonText, companyName) {
@@ -2481,7 +2499,7 @@ function startDashboard() {
     return parts.join(' ').trim();
   }
 
-  function syncComputedRowFields(row) {
+  function syncComputedRowFields(row,provisional=provisionalMessage(row)) {
     if (!Array.isArray(row)) return row;
     while (row.length <= COL.IMPORTANT_MSG) row.push('');
 
@@ -2507,7 +2525,7 @@ function startDashboard() {
     row[COL.COMPANY_TYPE] = cleanText(row[COL.COMPANY_TYPE]);
     row[COL.INCORPORATED_ON] = normalizeStoredDate(row[COL.INCORPORATED_ON]);
     row[COL.SIC_CODES] = cleanText(row[COL.SIC_CODES]);
-    row[COL.IMPORTANT_MSG] = generateImportantMessage(row);
+    row[COL.IMPORTANT_MSG] = provisional?listingMessage(row):generateImportantMessage(row);
     return row;
   }
   function normalizeStoredRow(row) {
@@ -2643,10 +2661,10 @@ function startDashboard() {
   function applyGazetteNoticeDetail(row, detailJson) {
     var topic = detailJson && detailJson.result && detailJson.result.primaryTopic;
     var about = topic && topic.isAbout ? topic.isAbout : {};
-    var company = about.company || {};
+    var company = about.company || about.hasCompany || {};
     var courtCase = about.hasCourtCase || {};
     var court = courtCase.hasCourt || {};
-    var administrators = about.administrator || [];
+    var administrators = about.administrator || about.hasAdministrator || [];
     var rawJson = detailJson && detailJson.__raw ? detailJson.__raw : '';
 
     if (topic && topic.hasPublicationDate) {
@@ -2722,7 +2740,7 @@ function startDashboard() {
       row[COL.ADMINS] = adminSummary;
     }
 
-    return syncComputedRowFields(row);
+    return syncComputedRowFields(row,false);
   }
 
 
@@ -2754,7 +2772,7 @@ function startDashboard() {
     return [];
   }
 
-  function recordImportState(kind, from, to, items=[]) {
+  function recordImportState(kind, from, to, items=[],at=Date.now()) {
     const counts = {};
     if (kind==='checked') {
       for (const item of items) {
@@ -2770,7 +2788,8 @@ function startDashboard() {
       (e.kind==='checked' && kind!=='checked'));
     const last = previous.find(e => e.from<=from && e.to>=to);
     const earlySaved = kind==='interrupted' && !!(last?.kind==='early' || last?.earlySaved===true);
-    checkHistory.unshift({kind,from,to,counts,at:Date.now(),earlySaved});
+    checkHistory.unshift({kind,from,to,counts,at,earlySaved});
+    checkHistory.sort((a,b)=>b.at-a.at);
     try {
       localStorage.setItem(IMPORT_CHECKS, JSON.stringify(checkHistory));
       localOnly.hidden = true;
@@ -3004,7 +3023,7 @@ function startDashboard() {
     $('#earlyFinish').prop('hidden',!earlyPages.size || !listedTotal || locked || !!running || !allowFull);
     const londonHour=Number(new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/London',hour:'2-digit',hourCycle:'h23'}).format(new Date()));
     $('#earlyFinish').text(londonHour>=7 && londonHour<21 ? 'Queue full import' : 'Run full import');
-    let help='Names, notice IDs and available company numbers appear first. Use the full import for courts, appointment dates and administrators.';
+    let help='The list creates provisional messages from complete facts. Import full notice JSON or run the full import for details the list omits.';
     if (!valid) help='Choose dates in order, ending no later than today in the UK.';
     else if (queueWait?.firstPage) help='Your full import is still queued. It will fill in available details for these dates and merge matching notice IDs.';
     else if (!canImportList()) help='Please wait for the current operation to finish before adding another list.';
@@ -3018,6 +3037,141 @@ function startDashboard() {
       $('#earlyFinish').prop('hidden',!remaining || locked || !allowFull);
     }
     $('#earlyHint').text(help);
+    const nextIncomplete=!earlyPanel.hidden&&valid&&!locked&&[...recordsById.values()].find(row=>{
+      const day=datesById.get(row[4]);return day>=from&&day<=to&&missing(row);
+    });
+    $('#earlyExtra').prop('hidden',!nextIncomplete);
+    if(nextIncomplete)$('#earlyDetailLink').attr('href',detailJsonUrl(nextIncomplete[4])).text((nextIncomplete[1]||'Notice')+' · '+nextIncomplete[4]+' ↗');
+    else $('#earlyDetailLink').removeAttr('href').empty();
+  }
+
+  // The Gazette list can end mid-word. A link to JSON is not the notice itself.
+  // Keep the label in column 19 so that a draft survives both a backup and a
+  // round trip through the existing 17-column spreadsheet format.
+  function provisionalMessage(row) {
+    return String(row[COL.IMPORTANT_MSG]||'').startsWith('Provisional · ');
+  }
+  function listingMessage(row) {
+    const parts=[row[COL.COMPANY_NAME],row[COL.TYPE]||'Administration notice'].filter(Boolean);
+    let message=parts.join(' — ')+'.';
+    if(row[COL.COURT_NAME])message+=' '+row[COL.COURT_NAME]+'.';
+    if(row[COL.COURT_NUM])message+=' Court number '+row[COL.COURT_NUM]+'.';
+    if(row[COL.DATE_APPT])message+=' Appointment date '+row[COL.DATE_APPT]+'.';
+    if(row[COL.ADMINS])message+=' Appointed '+row[COL.ADMINS]+'.';
+    return 'Provisional · '+message;
+  }
+  function listingText(entry) {
+    const template=document.createElement('template');
+    template.innerHTML=cleanText(entry.content);
+    template.content.querySelectorAll('script,style,noscript').forEach(node=>node.remove());
+    template.content.querySelectorAll('p,div,li,br,tr').forEach(node=>node.after(' '));
+    return cleanText(template.content.textContent);
+  }
+  function listingNumber(text) {
+    const match=text.match(/\bCompany\s*(?:Number|No\.?)\s*:?\s*([A-Z]{0,2}\d{4,8}[A-Z]?)(?=\s*(?:\)|,|;|$|(?:Registered office|Nature of Business|Trading Name|Principal trading address)\s*:))/i);
+    return match ? match[1].toUpperCase() : '';
+  }
+  function earlyFields(entry,row) {
+    const source=listingText(entry);
+    const header=source.match(/^(?:In (?:the )?)?(.{1,280}?\bCourt\b.*?)\s+Court\s+Number\s*:\s*(.+)$/i);
+    // The exact listing title bounds the case number, including references
+    // with spaces or parenthesized company names.
+    if(header){
+      const title=cleanText(entry.title);
+      const cut=header[2].toUpperCase().indexOf(' '+title.toUpperCase());
+      const ref=cut>0?header[2].slice(0,cut).trim():'';
+      if(ref && /\d/.test(ref) && /^[A-Z0-9][A-Z0-9().,\/\s–-]{0,79}$/i.test(ref) &&
+          !isTruncatedText(header[1]) && !isTruncatedText(ref)){
+        row[COL.COURT_NAME]=header[1].replace(/[.,;]+$/,'');
+        row[COL.COURT_NUM]=ref;
+      }
+    }
+    const start=source.match(/\bCompany\s*(?:Number|No\.?)\s*:?\s*[A-Z]{0,2}\d{4,8}[A-Z]?\s*\)?\s*/i);
+    const body=start?source.slice(start.index+start[0].length):source;
+    const label=/\b(registered office(?: address)?|principal trading address|nature of (?:the )?business|trading (?:name|as)|date of appointment|(?:joint )?administrators?|name of (?:the )?administrators?|appointment of administrators|office holder(?: details)?|contact(?: details)?|further details|additional information|correspondence address|address for service|person to contact|ip (?:no\.?|number))\s*:\s*/ig;
+    const matches=[...body.matchAll(label)];
+    for(let i=0;i<matches.length;i++){
+      const marker=matches[i],field=marker[1].toLowerCase(),end=matches[i+1]?.index??body.length;
+      let v=cleanText(body.slice(marker.index+marker[0].length,end));
+      if(!v||isTruncatedText(v)||/\.{3}|(?:^|\s)[a-z][a-z ]{2,22}:\s/i.test(v))continue;
+      v=v.replace(/[;,]+$/,'').trim();
+      const address=field.startsWith('registered office')||field==='principal trading address';
+      if(address){
+        // Require a whole labelled address. Never use map coordinates, a
+        // practitioner address or a different address to fill a blank.
+        if(!/\b(?:GIR\s*0AA|[A-Z]{1,2}\d[A-Z0-9]?\s*\d[A-Z]{2})\.?$/i.test(v))continue;
+        const col=field==='principal trading address'?COL.PRINCIPAL_ADDR:COL.REG_OFFICE;
+        if(!row[col])row[col]=v;
+      } else if(field.startsWith('nature of')) row[COL.NATURE_BIZ]=v;
+      else if(field.startsWith('trading ')) row[COL.TRADING_NAME]=v;
+      else if(field==='date of appointment' && /^(?:\d{4}-\d\d-\d\d|\d{1,2} [a-z]{3,9} \d{4})$/i.test(v) && isoDate(v))row[COL.DATE_APPT]=v;
+    }
+    return syncComputedRowFields(row,true);
+  }
+
+  function detailJsonUrl(id) {
+    return validId(id)?noticeUrl(id)+'/data.json?view=linked-data':'';
+  }
+  function detailJsonLink(id) {
+    return $('<a>',{href:detailJsonUrl(id),class:'notice-link',target:'_blank',rel:'noopener noreferrer',
+      'aria-label':'Open full Gazette JSON for notice '+id+' in a new tab'}).text('Full JSON ↗');
+  }
+  function importDetailDocument(doc,known,from,to) {
+    const topic=doc.detailJson?.result?.primaryTopic;
+    const id=extractNoticeIdFromDetail(doc.detailJson,'');
+    if(!topic||!validId(id)||id!==doc.noticeId)throw new Error('The detail file needs a valid Gazette notice ID.');
+    const code=cleanText(topic.hasNoticeCode);
+    if((code&&!adminCode.test(code))||(!code&&!known))throw new Error('Use an administration notice or import its list first.');
+    for(const ref of [topic._about,topic['@id'],topic.has_anchor]){
+      const linked=cleanText(ref).match(/\/notice\/(?:[A-Za-z]-\d+-)?(\d+)(?:[\/?#]|$)/)?.[1];
+      if(linked && linked!==id)throw new Error('Conflicting notice IDs. Check the JSON before importing.');
+    }
+    const row=Array(20).fill('');
+    row[COL.NOTICE_ID]=id;
+    row[COL.TYPE]=noticeTypes[code]||known?.[COL.TYPE]||'';
+    // Only the linked administrators' organizations belong in this summary.
+    applyGazetteNoticeDetail(row,{result:{primaryTopic:topic}});
+    if(!row[0]&&!topic.hasPublicationDate&&known)row[0]=known[0];
+    const date=isoDate(row[0]);
+    if(!date||date<from||date>to)throw new Error('Notice '+id+' is outside the selected dates or lacks a publication date.');
+    for(const k of [1,5,7,8,9,10,11,12,14])if(isTruncatedText(row[k]))row[k]='';
+    if(!row[1]&&!row[5])throw new Error('Notice '+id+' has no company information. Use the full notice JSON.');
+    if(![7,8,10,11,12,13,14].some(k=>row[k]))throw new Error('No usable detail fields in notice '+id+'.');
+    if(!known&&(!row[1]||!row[3]))throw new Error('Import the list first so the company and notice type can be matched.');
+    const partial=isAppointment(row)&&(!(row[13]||known?.[13])||!(row[14]||known?.[14]));
+    return syncComputedRowFields(row,partial);
+  }
+
+  function checkEarlyMatch(known,row) {
+    if(!known)return;
+    const id=row[4];
+    const oldNum=normalizeCompanyNumber(known[5]),num=normalizeCompanyNumber(row[5]);
+    const short=missing(known)&&/^\d{4,7}$/.test(oldNum)&&/^\d{8}$/.test(num)&&num.startsWith(oldNum);
+    if((known[0]&&row[0]&&isoDate(known[0])!==isoDate(row[0])) ||
+       (known[3]&&row[3]&&known[3].toLowerCase()!==row[3].toLowerCase()) ||
+       (oldNum&&num&&!short&&normalizeCompanyLookupNumber(num)!==normalizeCompanyLookupNumber(oldNum))){
+      throw new Error('Notice '+id+' conflicts with its saved date, type or company number. Check the original notice.');
+    }
+    const key=s=>cleanText(s).toUpperCase().replace(/[^A-Z0-9]/g,'');
+    if((!oldNum||!num||short)&&known[1]&&row[1]&&key(known[1])!==key(row[1])){
+      throw new Error('The company name for '+id+' does not match the saved notice.');
+    }
+  }
+  function earlyCoverage(ids){
+    let office=0,trading=0,drafts=0;
+    for(const id of ids){
+      const row=recordsById.get(id);
+      if(!row)continue;
+      if(row[11])office++;
+      if(row[12])trading++;
+      if(provisionalMessage(row))drafts++;
+    }
+    if(!ids.length)return '';
+    const addresses=office||trading?
+      office+' registered '+(office===1?'office':'offices')+' · '+trading+' trading '+(trading===1?'address':'addresses'):
+      'No complete addresses';
+    return ' '+addresses+' · '+drafts+' provisional '+(drafts===1?'message.':'messages.')+
+      (drafts?' Shortened fields stay pending.':'');
   }
 
   function parseListPage(text,from,to) {
@@ -3041,6 +3195,7 @@ function startDashboard() {
       if (!day || day<from || day>to) throw new Error('The list contains a notice outside the selected publication dates. Check both dates above.');
       const item=feedItem(entry);
       if (!item) throw new Error('This file includes a different notice type. Use the administration list linked above.');
+      earlyFields(entry,item.row);
       return item.row;
     });
     return {number,size,total,pages,rows};
@@ -3058,10 +3213,21 @@ function startDashboard() {
       if (!canImportList() || from!==$startDate.val() || to!==$endDate.val()) {
         throw new Error('The active import or dates changed. Wait for the full import or check the dates and retry.');
       }
-      // Validate all files first. A bad page leaves the saved records unchanged.
-      const parsed=inputs.map(text=>parseListPage(text,from,to));
-      const {total,size,pages}=parsed[0];
-      const remembered=pages>1 && total===listedTotal && size===pageSize ? new Map(earlyPages) : new Map();
+      // Parse every selected file and match notice identities before saving anything.
+      const parsed=[],details=[];
+      for(const text of inputs){
+        let json;
+        try{json=JSON.parse(text.trim())}catch{throw new Error('Paste one complete Gazette JSON list or notice. Web pages and partial selections cannot be imported.')}
+        if(json?.result?.primaryTopic||Array.isArray(json?.['@graph'])){
+          const doc=classifyPastedJson(text.trim());
+          if(doc.type!=='detail')throw new Error('Choose an individual Gazette JSON notice.');
+          details.push(doc);
+        }else parsed.push(parseListPage(text,from,to));
+      }
+      const {total,size,pages}=parsed[0]||{};
+      const sameSet=pages>1&&total===listedTotal&&size===pageSize;
+      const remembered=sameSet?new Map(earlyPages):new Map();
+      const known=new Map(savedRows().map(row=>[row[4],row]));
       const incoming=new Map();
       for (const page of parsed) {
         if (page.total!==total || page.size!==size) throw new Error('The page totals differ. Save the current set of pages and try again.');
@@ -3070,29 +3236,45 @@ function startDashboard() {
           throw new Error('The list changed between downloads. Start at page 1 again. Your records will be kept.');
         }
         remembered.set(page.number,ids);
-        for (const row of page.rows) incoming.set(row[COL.NOTICE_ID],row);
+        for (const row of page.rows) {
+          const old=known.get(row[4]);
+          // A new excerpt must never replace completed details or the review state.
+          if(old&&!missing(old))continue;
+          checkEarlyMatch(old,row);
+          incoming.set(row[4],row);
+        }
       }
       const allIds=[...remembered.values()].flat();
-      if (new Set(allIds).size!==allIds.length) throw new Error('A notice appears twice in these pages. Reopen the current list and try again.');
-      // A listing never replaces a detailed record, even if the source excerpt changed.
-      const known=new Set(savedRows().map(row=>row[COL.NOTICE_ID]));
-      const additions=[...incoming.values()].filter(row=>!known.has(row[COL.NOTICE_ID]));
-      if (additions.length) {
-        // Preserve the analyst’s current view. Show latest import reveals new records.
-        commit(additions);
-        dataTable.page('first').draw('page');
+      if(new Set(allIds).size!==allIds.length)throw new Error('A notice appears twice in these pages. Reopen the current list and try again.');
+      for(const doc of details){
+        const old=known.get(doc.noticeId);
+        const listing=incoming.get(doc.noticeId);
+        const row=importDetailDocument(doc,listing||old,from,to);
+        checkEarlyMatch(listing,row);
+        checkEarlyMatch(old,row);
+        incoming.set(row[4],listing?combine(listing,row,true):row);
       }
-      earlyPages=remembered;
-      if(pages<=1 || total!==listedTotal || size!==pageSize) earlyAdded.clear();
-      publishEarly(allIds,additions);
-      recordImportState('early',from,to);
-      listedTotal=total;
-      pageSize=size;
-      pageCount=pages;
-      const count=additions.length;
-      const summary=total===0 ? 'The saved page reports no notices.' :
-        count+' new · '+(incoming.size-count)+' already saved · '+allIds.length+' of '+total+' listings checked.'+
-        (remembered.size<pages ? ' Open the next list page to continue.' : '');
+      const rows=[...incoming.values()];
+      const changes=rows.length?commit(rows):{added:0,changed:0,addedIds:[],changedIds:[]};
+      if(changes.added)dataTable.page('first').draw('page');
+      let scope=dedup([...allIds,...details.map(doc=>doc.noticeId)]);
+      if(parsed.length){
+        earlyPages=remembered;
+        if(!sameSet)earlyAdded.clear();
+        listedTotal=total;
+        pageSize=size;
+        pageCount=pages;
+        if(changes.added||changes.changed||!allIds.length)recordImportState('early',from,to);
+        publishEarly(scope,rows.filter(row=>!known.has(row[4])),changes.changedIds);
+      }else{
+        const batch=makeBatch('Early Import',scope);
+        addChanges(batch,changes);
+        publishBatch(batch);
+      }
+      const summary=scope.length===0?'The saved page reports no notices.':
+        changes.added+' new · '+changes.changed+' updated'+
+        (parsed.length?' · '+allIds.length+' of '+total+' listings checked.':'.')+
+        earlyCoverage(scope)+(parsed.length&&remembered.size<pages?' Open the next list page to continue.':'');
       if (!running && $progressArea.attr('data-state')==='done') $progressArea.removeClass('visible');
       earlyMessage(summary);
       $('#earlyText').val('');
@@ -3154,6 +3336,7 @@ function startDashboard() {
     const busy = !!running || !!pendingLoad || earlyReading;
     const saved = dataTable.rows().count() > 0;
     $('#chooseFile').prop('disabled',busy);
+    $('#overnightButton').prop('disabled',busy||checkingNight);
     $('#backup').prop('disabled',!saved);
     $('#filterRange,#resetDates').prop('disabled',!saved);
     $('#connectLive').prop('hidden',!popup).prop('disabled',!!running);
@@ -3224,13 +3407,16 @@ function startDashboard() {
   function onPortMessage(event) {
     const packet=event.data;
     if (packet?.type==='gazette-connected' && pendingLoad && !service && popup && !popup.closed) {
-      const {from,to,detailsOnly}=pendingLoad;
+      const {from,to,detailsOnly,overnightOnly}=pendingLoad;
       pendingLoad=null;
       service=true;
       connectButton.textContent='Disconnect';
       liveHelp.open=false;
       updateClock();
-      loadRange(from,to,detailsOnly);
+      if(overnightOnly){
+        showProgress('Connected to the Windows helper.',100,'done');
+        readNight(true);
+      }else loadRange(from,to,detailsOnly);
     } else if (packet?.type==='gazette-disconnected') {
       endConnection('The connection ended. Choose Load notices to reconnect, or use Open dashboard.cmd to load without an approval window.');
     } else if (service && pendingReply && packet?.id===pendingReply.id) {
@@ -3259,7 +3445,7 @@ function startDashboard() {
   });
 
   // Open the approval window within the user's click. Start only the approved range.
-  function connectForLoad(from,to,detailsOnly) {
+  function connectForLoad(from,to,detailsOnly,overnightOnly=false) {
     if (location.protocol!=='https:' && !(location.protocol==='http:' && ['localhost','127.0.0.1'].includes(location.hostname))) {
       return connectionHelp('This copy is open from disk or an unsecured site. Run Open dashboard.cmd on Windows, or open the published HTTPS dashboard.');
     }
@@ -3267,7 +3453,7 @@ function startDashboard() {
       popup=window.open(helperOrigin+'/connect.html#'+encodeURIComponent(location.origin),'_blank','popup,width=530,height=520');
     } catch { popup=null; }
     if (!popup) return connectionHelp('The approval window was blocked. Allow popups for this site or use Open dashboard.cmd on Windows.');
-    pendingLoad={from,to,detailsOnly};
+    pendingLoad={from,to,detailsOnly,overnightOnly};
     connectButton.textContent='Cancel connection';
     liveHelp.open=false;
     updateClock();
@@ -3576,11 +3762,10 @@ function startDashboard() {
     row[COL.NOTICE_ID] = id;
     const category = [entry.category].flat()[0];
     row[COL.TYPE] = cleanText(category?.['@term'] || category?.term) || noticeTypes[code];
-    // The list is only a teaser. Never use incomplete descriptions as final detail fields.
-    const template = document.createElement('template');
-    template.innerHTML = cleanText(entry.content);
-    const excerpt = cleanText(template.content.textContent);
-    row[COL.COMPANY_NUM] = excerpt.match(/Company\s*Number\s*:?\s*([A-Z]{0,2}\d{4,8}[A-Z]?)\b/i)?.[1] || '';
+    const excerpt=listingText(entry);
+    row[COL.COMPANY_NUM]=listingNumber(excerpt);
+    const cut=excerpt.match(/\bCompany\s*Number\s*:?\s*([A-Z]{0,2}\d{1,7})(?:…|\.{3})/i);
+    if(cut&&!row[5])row.cutNumber=cut[1].toUpperCase();
     const revision = [code,cleanText(entry.published),cleanText(entry.updated)].join('|');
     return {id,code,revision,row:syncComputedRowFields(row)};
   }
@@ -3621,11 +3806,11 @@ function startDashboard() {
     }
     if (record.publication) row[COL.PUB_DATE] = record.publication;
     if (!row[COL.TYPE] && record.code) row[COL.TYPE] = noticeTypes[record.code];
-    return syncComputedRowFields(row);
+    return syncComputedRowFields(row,false);
   }
 
   function missing(row) {
-    return !row[COL.COMPANY_NUM] || !row[COL.COMPANY_NAME] ||
+    return provisionalMessage(row) || !row[COL.COMPANY_NUM] || !row[COL.COMPANY_NAME] ||
       (isAppointment(row) && (!isoDate(row[COL.DATE_APPT]) || !row[COL.ADMINS])) ||
       (![COL.NATURE_BIZ,COL.REG_OFFICE,COL.PRINCIPAL_ADDR,COL.COURT_NAME,COL.ADMINS].some(col => row[col]));
   }
@@ -3638,6 +3823,7 @@ function startDashboard() {
     for (const row of incomplete) {
       const li = $('<li>').appendTo(list);
       $('<a>', {href:noticeUrl(row[4]),target:'_blank',rel:'noopener noreferrer'}).text((row[1] || 'Notice') + ' · ' + row[4]).appendTo(li);
+      li.append(' · ',detailJsonLink(row[4]));
     }
   }
 
@@ -3647,10 +3833,16 @@ function startDashboard() {
     incoming.forEach((value,col) => {
       if (value && (authoritative || !row[col] || isTruncatedText(row[col]))) row[col] = value;
     });
-    if (row[5] !== previous[5] && previous[5]) {
-      for (const col of [15,16,17,18]) row[col] = incoming[col] || '';
+
+    // Some older list imports saved a cut-off company number as a CRMZ link.
+    // Repair only unconfirmed rows when the supplied excerpt proves the cut.
+    if(!authoritative && missing(previous) && !previous[14] && !previous[11] && previous[5]){
+      if(incoming.cutNumber===previous[5])row[5]='';
+      else if(/^\d{4,7}$/.test(previous[5])&&/^\d{8}$/.test(incoming[5])&&incoming[5].startsWith(previous[5]))row[5]=incoming[5];
     }
-    return syncComputedRowFields(row);
+    if(row[5]!==previous[5]&&previous[5])for(const col of [15,16,17,18])row[col]=incoming[col]||'';
+    const draft=provisionalMessage(incoming)&&(provisionalMessage(previous)||missing(previous));
+    return syncComputedRowFields(row,draft);
   }
 
   // Save completed batches so that cancellation and retries never lose earlier work.
@@ -3944,7 +4136,7 @@ function startDashboard() {
     }
     function addrLabelOf(ref) {
       var a = deref(ref);
-      return a ? cleanText(a.label || a['rdfs:label'] || a['street-address'] || '') : '';
+      return extractAddressLabel(a);
     }
     function orgNameOf(ref) {
       var o = deref(ref);
@@ -3965,7 +4157,7 @@ function startDashboard() {
     adminRefs = adminRefs == null ? [] : (Array.isArray(adminRefs) ? adminRefs : [adminRefs]);
     var administrators = adminRefs.map(function(ref) {
       var p = deref(ref) || {};
-      var nm = cleanText(p.name || p.familyName || '');
+      var nm = cleanText(p.name || p['foaf:name'] || p.familyName || '');
       var ip = cleanText(p.hasIPnum || '');
       if (ip && nm) nm = nm + ' ' + ip;
       else if (ip) nm = ip;
@@ -4034,6 +4226,112 @@ function startDashboard() {
     return { type: 'unknown' };
   }
 
+  // Read the public overnight bundle from the local helper. The GitHub
+  // version must go through the same explicit approval as live requests.
+  const nightKey = pathScope+'gazette_overnight_seen';
+  let checkingNight = false;
+  function showNight(text) {
+    $('#overnightStatus').prop('hidden',!text).text(text);
+  }
+  function mergeNight(bundle,manual) {
+    if(bundle?.status==='empty') {
+      if(manual)showNight('No overnight results yet. The scheduled run starts at 12:30 AM Eastern.');
+      return;
+    }
+    const {day,at,status,feed,details}=bundle;
+    const time=Date.parse(at);
+    if(bundle.format!=='gazette-bundle'||!Array.isArray(feed)||!Array.isArray(details)||
+        !['complete','partial'].includes(status)||!Number.isFinite(time)||!day||isoDate(day)!==day||day>ukToday()){
+      throw new Error('Invalid overnight result. Check the Windows helper and the schedule log.');
+    }
+    const stamp='Overnight check · '+formatET(time)+' · ';
+    if(!manual&&stored(nightKey)===at) {
+      showNight(stamp+feed.length+' listings in the overnight file'+(status==='partial'?' · Partial results':'')+
+        (day<ukToday()?' · No newer overnight result yet.':''));
+      return;
+    }
+    // Never treat a previously saved day as today's check or overwrite newer facts.
+    const rows=new Map(),seen=new Set(),prior=new Map(savedRows().map(r=>[r[4],r]));
+    for(const entry of feed){
+      const item=feedItem(entry);
+      if(!item||!entry.published||isoDate(item.row[0])!==day||rows.has(item.id))throw new Error('Invalid overnight notice list.');
+      rows.set(item.id,earlyFields(entry,item.row));
+    }
+    for(const detail of details) {
+      const doc=classifyPastedJson(JSON.stringify(detail));
+      const listing=rows.get(doc.noticeId);
+      if(!listing||seen.has(doc.noticeId))throw new Error('The overnight details do not match the saved notice list.');
+      try {
+        const row=importDetailDocument(doc,listing,day,day);
+        checkEarlyMatch(listing,row);
+        rows.set(doc.noticeId,combine(listing,row,true));
+      } catch {
+        // Keep this one provisional. Do not discard other valid notices.
+        continue;
+      }
+      seen.add(doc.noticeId);
+    }
+    const updates=[],conflicts=[];
+    for(const [id,row] of rows){
+      const old=prior.get(id);
+      if(old&&!missing(old)&&provisionalMessage(row))continue;
+      try { checkEarlyMatch(old,row); }
+      catch { conflicts.push(id);continue; }
+      updates.push(row);
+    }
+    const changes=updates.length?commit(updates):{added:0,changed:0};
+    const items=[...rows.keys()].map(id=>({id,row:recordsById.get(id)}));
+    const partial=status==='partial'||seen.size!==rows.size||conflicts.length>0||items.some(item=>!item.row||missing(item.row));
+    if(changes.added||changes.changed) {
+      const batch=makeBatch('Overnight import',[...rows.keys()]);
+      addChanges(batch,changes);
+      publishBatch(batch,partial);
+    }
+    if(!checkHistory.some(e=>e.from<=day&&e.to>=day&&e.at>=time)){
+      recordImportState(partial?'partial':'checked',day,day,items,time);
+    }
+    if(!conflicts.length)saveMeta(nightKey,at);
+    showNight(stamp+rows.size+' for '+day+' · '+changes.added+' new · '+changes.changed+' updated'+
+      (partial?' · Partial results. Check missing details.':'')+(day<ukToday()?' · No newer overnight result yet.':'')+
+      (conflicts.length?' Conflicting records left unchanged for '+conflicts.join(', ')+'.':''));
+  }
+  async function readNight(manual=false){
+    if(checkingNight||running||pendingLoad||earlyReading)return;
+    if(!service) {
+      if(manual)connectForLoad(null,null,false,true);
+      return;
+    }
+    checkingNight=true;
+    const control=new AbortController();
+    const timer=setTimeout(()=>control.abort(),15000);
+    $('#overnightButton').prop('disabled',true);
+    if(manual)showNight('Checking for saved overnight notices…');
+    try {
+      const response=await helperRequest('overnight',control.signal);
+      if(!response.ok)throw new Error('Use the updated Windows helper or open the saved JSON through Import files.');
+      const bundle=await response.json();
+      if(!running&&!pendingLoad&&!earlyReading)mergeNight(bundle,manual);
+    }catch(err){
+      if(manual||!localDashboard)showNight('Overnight import unavailable. '+err.message);
+      else showNight('Could not read overnight results. Check the Windows helper and select Overnight results to retry.');
+    }finally{
+      clearTimeout(timer);
+      checkingNight=false;
+      updateControls();
+    }
+  }
+  $('#overnightButton').on('click',()=>readNight(true));
+  function watchNight(){
+    if(!localDashboard)return;
+    readNight();
+    // A tab left open can pick up newly saved results without querying The Gazette.
+    setInterval(()=>{
+      const hour=Number(new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/London',hour:'2-digit',hourCycle:'h23'}).format(new Date()));
+      if(hour>=4&&hour<=7)readNight();
+    },5*60*1000);
+    document.addEventListener('visibilitychange',()=>{if(!document.hidden)readNight()});
+  }
+
   function importedJson(raw,restore={}) {
     const source = JSON.parse(raw);
     if (source?.format === 'gazette-backup' || Array.isArray(source)) {
@@ -4050,7 +4348,7 @@ function startDashboard() {
     }
     const doc = classifyPastedJson(raw);
     if (doc.type === 'unknown') throw new Error('Choose a Gazette JSON list, detail or dashboard backup.');
-    const rows = (doc.entries || []).map(feedItem).filter(Boolean).map(item=>item.row);
+    const rows = (doc.entries || []).map(entry=>{const item=feedItem(entry);return item?earlyFields(entry,item.row):null}).filter(Boolean);
     const documents = doc.type === 'detail' ? [doc] : (doc.details || []).map(v=>classifyPastedJson(JSON.stringify(v)));
     for (const detail of documents) {
       const topic = detail.detailJson?.result?.primaryTopic;
@@ -4256,6 +4554,7 @@ function startDashboard() {
   updateControls();
   updateClock();
   initImportStatus();
+  watchNight();
   setInterval(updateClock,30000);
   window.addEventListener('storage',e=>{
     if (e.key === STORAGE_KEY && canImportList() && !earlyReading) {
